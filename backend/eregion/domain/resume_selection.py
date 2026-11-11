@@ -3,8 +3,8 @@ from pydantic import Field
 from eregion.domain.schemas import (AnalysisModel, SupportedClaim, TailoredResume, ResumeEntry,
     ResumeSection)
 from eregion.domain.domain import normalize_text
-from eregion.domain.quality import (ensure_foundational_resume_sections, entry_section,
-    normalize_generated_resume_metadata, validate_resume_structure)
+from eregion.domain.quality import (clean_tailored_resume, ensure_foundational_resume_sections,
+    entry_section, normalize_generated_resume_metadata, validate_resume_structure)
 
 class SelectionBullet(AnalysisModel):
     text: str = Field(min_length=1)
@@ -78,6 +78,10 @@ When a summary or profile source entry is supplied, write the summary from that 
 instead of restating experience or project bullets.
 Summary evidence must belong to one non-education source entry per sentence; keep academic claims
 in their separate education entries. Never merge undergraduate and graduate records into one claim.
+Keep the resume's own wording for every fact: its terms, technologies, scope and qualifiers. You
+may shorten, reorder or tighten a bullet, but never add or upgrade a descriptor the cited evidence
+does not state (a "web workspace" stays a web workspace, not an "AI workspace"; "helped build"
+does not become "led"). Each bullet is checked against its evidence, and any added word fails it.
 Do not invent facts, numbers, qualifications or experience. Do not repeat summary text in entry bullets. Headings,
 organizations, contact details and dates are restored by code; do not emit or rewrite them.
 Education headers are citation evidence, not additional bullets: keep degree, school and dates in
@@ -115,6 +119,9 @@ def remove_unsupported(state):
     revised = state.tailored_resume.model_copy(update={'sections': sections})
     revised = ensure_foundational_resume_sections(revised, list(sources.values()), evidence)
     revised = normalize_generated_resume_metadata(revised, list(sources.values()), source_resume_text=state.resume_text)
+    # The same cleanup as the write path: without it a restored section could
+    # duplicate claims and turn a one-bullet repair into a full model rewrite.
+    revised, _ = clean_tailored_resume(revised)
     issues = validate_resume_structure(revised, list(sources.values()), known_evidence_ids=set(evidence),
         allow_legacy_source_ids=False, source_resume_text=state.resume_text)
     return None if any(i.severity == 'error' for i in issues) else revised

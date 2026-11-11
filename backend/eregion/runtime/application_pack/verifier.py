@@ -1,7 +1,13 @@
 """Conservative verifier shared by resume, cover letter and answer artifacts."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from threading import RLock
 
 from eregion.runtime.application_pack.types import (
     ApplicationAnswer, ArtifactVerification, ClaimIssue, CoverLetter,
@@ -54,6 +60,70 @@ def _contains_supported_text(claim: str, evidence: EvidenceSnapshotItem) -> bool
         if quote and re.fullmatch(prefix + re.escape(quote) + suffix, target):
             return True
     return False
+
+
+def _listed_skill(claim: str, evidence: EvidenceSnapshotItem) -> bool:
+    """A Skills bullet that is exactly one skill listed in its cited Skills text.
+
+    These items are restored by code from the resume's own list, so there is no
+    paraphrase to judge. Negated or uncertain clauses are never listed items.
+    """
+    from eregion.domain.quality import affirmative_skill_clauses
+    target = normalize_text(claim)
+    return bool(target) and any(target == normalize_text(item) for source in
+        (evidence.claim_text, evidence.exact_quote or '') if source
+        for item in affirmative_skill_clauses(source))
+
+
+_FACT_WORDS = re.compile(
+    r"\b(years?|built|led|managed|developed|used|deployed|have|has|bring|possess|"
+    r"increased|reduced|experienced|skilled|expert|proficient|proven|"
+    r"delivered|achieved|contributed|background|familiar|certified)\b|\d|"
+    # "Experience" is a candidate claim only as someone's experience; "customer
+    # experience" in an employer goal is not.
+    r"\b(?:my|of|with|in|hands-on|prior|previous|professional|relevant)\s+experience\b|"
+    r"\bexperience\s+(?:in|with|building|using|as|on|across|developing)\b", re.I)
+_CANDIDATE = re.compile(r"\b(?:i|i'm|i've|i'd|me|my|mine|myself)\b", re.I)
+
+
+def _mentions_role(text: str, role: str) -> bool:
+    """The full posting title, or its main title before a team/location/start suffix."""
+    written = normalize_text(text)
+    main = re.split(r"\s+[-–—|:]\s+|,|\(", role, maxsplit=1)[0]
+    return any(normalize_text(title) and normalize_text(title) in written for title in (role, main))
+
+
+def _fact_subjects(text: str) -> tuple[bool, bool]:
+    """(states a fact about the candidate, states a fact about someone else).
+
+    A sentence with fact words is about the candidate when it is in the first
+    person; otherwise it describes the employer, team or role.
+    """
+    candidate = employer = False
+    for sentence in re.split(r"(?<=[.!?])\s+", text.strip()):
+        # "The role requires ..." left here was not stated exactly by the posting
+        # (stated ones were removed before); it is an unverified claim, not context.
+        if _EMPLOYER_ATTRIBUTION.match(_PERCEPTION_LEAD.sub("", sentence)):
+            candidate = True
+            continue
+        if not _FACT_WORDS.search(sentence):
+            continue
+        if _CANDIDATE.search(sentence):
+            candidate = True
+        else:
+            employer = True
+    return candidate, employer
+
+
+# Claims judged together in one request; chunks run in parallel.
+JUDGE_CHUNK = 6
+# Two at a time: more parallel requests slowed material writing on one provider key.
+JUDGE_WORKERS = 2
+
+
+def _judge_key(candidate: dict) -> str:
+    return hashlib.sha256(json.dumps(candidate, sort_keys=True, ensure_ascii=False,
+                                     default=str).encode()).hexdigest()
 
 
 def _resume_quote_unchanged(claim: str, evidence: EvidenceSnapshotItem) -> bool:
@@ -163,6 +233,62 @@ class ArtifactVerifier:
 
     def __init__(self, semantic_judge=None):
         self._semantic_judge = semantic_judge
+        # Verdicts for an identical claim, evidence and context are reused, so
+        # re-checking a draft after a bullet is removed judges nothing again.
+        self._verdicts: OrderedDict[str, tuple[bool, str]] = OrderedDict()
+        self._lock = RLock()
+
+    def _judge(self, candidates: list[dict]):
+        """Judge in small parallel chunks; a failed chunk fails closed for its claims only."""
+        supported, reasons, unavailable, pending = set(), {}, set(), []
+        for candidate in candidates:
+            key = _judge_key({k: v for k, v in candidate.items() if k != 'claim_id'})
+            with self._lock:
+                cached = self._verdicts.get(key)
+            if cached is None:
+                pending.append((key, candidate))
+            elif cached[0]:
+                supported.add(candidate['claim_id'])
+            elif cached[1]:
+                reasons[candidate['claim_id']] = cached[1]
+        chunks = [pending[i:i + JUDGE_CHUNK] for i in range(0, len(pending), JUDGE_CHUNK)]
+
+        def run(chunk):
+            return self._semantic_judge([candidate for _, candidate in chunk])
+        if len(chunks) == 1:
+            outcomes = [self._outcome(run, chunks[0])]
+        elif chunks:
+            with ThreadPoolExecutor(max_workers=min(JUDGE_WORKERS, len(chunks)),
+                                    thread_name_prefix='claim-judge') as pool:
+                # Each request keeps the caller's accounting/usage context.
+                futures = [pool.submit(copy_context().run, self._outcome, run, chunk) for chunk in chunks]
+                outcomes = [future.result() for future in futures]
+        else:
+            outcomes = []
+        for chunk, (result, failed) in zip(chunks, outcomes):
+            for key, candidate in chunk:
+                claim_id = candidate['claim_id']
+                if failed:
+                    unavailable.add(claim_id)
+                    continue
+                ok = claim_id in result
+                reason = str(getattr(result, 'reasons', {}).get(claim_id, '') or '')
+                with self._lock:
+                    self._verdicts[key] = (ok, reason)
+                    while len(self._verdicts) > 5000:
+                        self._verdicts.popitem(last=False)
+                if ok:
+                    supported.add(claim_id)
+                elif reason:
+                    reasons[claim_id] = reason
+        return supported, reasons, unavailable
+
+    @staticmethod
+    def _outcome(run, chunk):
+        try:
+            return run(chunk), False
+        except Exception:
+            return None, True
 
     def verify(self, content: dict, artifact_type: str,
                evidence: list[EvidenceSnapshotItem], *, max_length: int | None = None,
@@ -238,8 +364,7 @@ class ArtifactVerifier:
                 issues.append(ClaimIssue(block_id="greeting", unsupported_text=letter.greeting,
                     reason="Greeting may invent a hiring-manager name.", cited_evidence_ids=[],
                     revision_instruction="Use a generic greeting or leave it blank."))
-            if letter.closing and re.search(r"\b(i|my|we|our|years?|built|led|managed|experience)\b|\d",
-                                            letter.closing, re.I):
+            if letter.closing and _FACT_WORDS.search(letter.closing):
                 issues.append(ClaimIssue(block_id="closing", unsupported_text=letter.closing,
                     reason="Closing contains an unverified candidate claim.", cited_evidence_ids=[],
                     revision_instruction="Use a neutral closing."))
@@ -281,9 +406,8 @@ class ArtifactVerifier:
                 issues.append(ClaimIssue(block_id="template-language", unsupported_text="",
                     reason="Cover letter contains generic template language.", cited_evidence_ids=[],
                     revision_instruction="Replace generic phrases with role-specific, evidence-backed fit."))
-            if len(letter.paragraphs) >= 3 and expected_role and normalize_text(expected_role) not in normalize_text(
-                " ".join(paragraph.text for paragraph in letter.paragraphs[:2])
-            ):
+            if len(letter.paragraphs) >= 3 and expected_role and not _mentions_role(
+                    " ".join(paragraph.text for paragraph in letter.paragraphs[:2]), expected_role):
                 issues.append(ClaimIssue(block_id="opening", unsupported_text=letter.paragraphs[0].text,
                     reason="Opening does not reference the target role.", cited_evidence_ids=[],
                     revision_instruction="Reference the verified target role in the opening."))
@@ -313,26 +437,43 @@ class ArtifactVerifier:
             candidate_text = (_without_employer_requirements(block.text, employer_context)
                               if artifact_type == "cover_letter" else block.text)
             candidate_text = candidate_text.replace(expected_role, "") if expected_role else candidate_text
-            factual = block.block_type.value == "factual" or bool(re.search(
-                r"\b(years?|built|led|managed|developed|used|deployed|have|has|bring|possess|"
-                r"increased|reduced|experienced?|skilled|expert|proficient|proven|"
-                r"delivered|achieved|contributed|background|familiar|certified)\b|\d",
-                candidate_text, re.I))
-            if (block.evidence_ids or block.evidence_version_ids) and not valid_ids:
+            cited_block = bool(block.evidence_ids or block.evidence_version_ids)
+            if artifact_type == "tailored_resume":
+                factual = block.block_type.value == "factual" or bool(_FACT_WORDS.search(candidate_text))
+                candidate_fact = employer_fact = False
+            else:
+                # Who a sentence is about decides what can support it: a first-person
+                # fact needs the candidate's evidence; a fact about the employer is
+                # checked against the posting. The model's paragraph label does not.
+                candidate_fact, employer_fact = _fact_subjects(candidate_text)
+                factual = candidate_fact or (cited_block and (
+                    employer_fact or block.block_type.value == "factual"))
+            if cited_block and not valid_ids:
                 reason = "Citation does not resolve to a matching confirmed evidence version."
+            elif (artifact_type != "tailored_resume" and not cited_block and not candidate_fact
+                    and employer_fact):
+                if self._semantic_judge is not None and employer_context:
+                    semantic_candidates.append({"claim_id": block.block_id, "claim": block.text,
+                        "employer_context": employer_context, "evidence": []})
+                    reason = None
+                else:
+                    reason = "A statement about the employer could not be checked against the posting."
             elif factual and artifact_type != "tailored_resume" and not block.evidence_version_ids:
                 reason = "Factual claim must cite a confirmed evidence version."
             elif factual and (not valid_ids or not citations):
                 reason = "Factual claim lacks a confirmed evidence version in this generation snapshot."
             elif factual and not any(
-                    (_resume_quote_unchanged(block.text, item) if artifact_type == 'tailored_resume'
-                     else _directly_supported(block.text, item))
+                    ((_resume_quote_unchanged(block.text, item) or _listed_skill(block.text, item))
+                     if artifact_type == 'tailored_resume' else _directly_supported(block.text, item))
                     or (artifact_type in {"cover_letter", "application_answer"}
                         and _contains_supported_text(block.text, item))
                     for item in citations):
                 if self._semantic_judge is not None:
+                    # A resume bullet is a candidate fact; the posting can never
+                    # support it, so it is not sent (or repeated per chunk) there.
+                    context = None if artifact_type == 'tailored_resume' else employer_context
                     semantic_candidates.append({"claim_id": block.block_id,
-                        "claim": block.text, "employer_context": employer_context, "evidence": [
+                        "claim": block.text, **({"employer_context": context} if context else {}), "evidence": [
                             {"claim": item.claim_text, "quote": item.exact_quote,
                              "source_section": item.source_section,
                              "category": item.category,
@@ -354,20 +495,17 @@ class ArtifactVerifier:
         # Reject the current draft before spending tokens judging its paraphrases.
         # A revised draft must go through every check again before approval.
         if semantic_candidates and not issues:
-            unavailable = False
-            try:
-                supported = self._semantic_judge(semantic_candidates)
-            except Exception:
-                supported, unavailable = set(), True
+            supported, reasons, unavailable = self._judge(semantic_candidates)
             for candidate in semantic_candidates:
                 if candidate["claim_id"] in supported:
                     continue
                 block = next(b for b in blocks if b.block_id == candidate["claim_id"])
+                reason = reasons.get(candidate["claim_id"])
                 issues.append(ClaimIssue(block_id=block.block_id, unsupported_text=block.text,
-                    reason=("Semantic verification is temporarily unavailable." if unavailable else
+                    reason=("Semantic verification is temporarily unavailable."
+                            if candidate["claim_id"] in unavailable else
                             "The cited evidence does not entail the complete claim." + (
-                                " " + str(getattr(supported, 'reasons', {}).get(candidate['claim_id'], ''))[:800]
-                                if getattr(supported, 'reasons', {}).get(candidate['claim_id']) else "")),
+                                " " + reason[:800] if reason else "")),
                     cited_evidence_ids=block.evidence_ids,
                     revision_instruction="Verify against the cited evidence; remove any added facts."))
         return ArtifactVerification(passed=not issues, issues=issues)

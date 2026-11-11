@@ -74,6 +74,11 @@ _COVER_SYSTEM = (
     "Express application intent once and any future contribution once. Do not repeat 'I would welcome "
     "the opportunity' or the same invitation in both the opening and closing. A future task may "
     "legitimately concern the same technology as a past fact; make the different tense and purpose explicit. "
+    "Use the greeting 'Dear Hiring Team,' and the sign-off 'Sincerely,'. Keep the letter under "
+    "3,500 characters. Name the role by its posting title in the opening. "
+    "Label paragraph_type by content: 'fit' or 'evidence' only for a paragraph that states candidate "
+    "facts and cites their evidence; a future task, intended contribution or application intent is "
+    "'motivation'; a final invitation or sign-off is 'closing'; the first application sentence is 'opening'. "
     "Use a distinct purpose for each paragraph: one plain application sentence; one supported past "
     "action with citations; one clearly future task from the verified employer context. An invitation "
     "is optional and appears at most once. Do not rotate 'welcome', 'hope', or 'contribute' to repeat "
@@ -194,6 +199,38 @@ def _header_only(item, header_lines) -> bool:
     contact = re.compile(r'@|\+?\d[\d\s().-]{6,}\d|https?://|www\.|linkedin|github|\.(?:com|io|dev|me|org)\b', re.I)
     return (any(contact.search(line) for line in lines)
             and all(contact.search(line) or len(line.split()) <= 4 for line in lines))
+
+
+_SAFE_GREETINGS = {"dear hiring manager", "dear hiring manager,", "dear hiring team",
+                   "dear hiring team,", "hello", "hello,"}
+
+
+def normalize_letter_frame(content: dict) -> dict:
+    """Greeting and sign-off carry no content: repair them instead of failing the letter.
+
+    A greeting naming a person may be invented, and a sign-off is not a place for
+    claims, so both fall back to the neutral forms the verifier accepts.
+    """
+    from eregion.runtime.application_pack.verifier import _FACT_WORDS
+    letter = dict(content)
+    if (letter.get("greeting") or "").strip().casefold() not in _SAFE_GREETINGS:
+        letter["greeting"] = "Dear Hiring Team,"
+    if letter.get("closing") and _FACT_WORDS.search(letter["closing"]):
+        letter["closing"] = "Sincerely,"
+    return letter
+
+
+def _transient_provider_error(exc: Exception) -> bool:
+    """Timeout, connection, rate-limit or 5xx: worth one more attempt."""
+    from eregion.runtime.model_runtime import model_failure
+    return model_failure(exc).code in {'model_timeout', 'model_unavailable', 'model_rate_limited'}
+
+
+def _only_removed_claims(previous: dict, revised: dict) -> bool:
+    """True when a revision kept a strict subset of the previous claims, unchanged."""
+    texts = lambda content: [normalize_text(c.text) for c in TailoredResume.model_validate(content).claims()]
+    before, after = texts(previous), texts(revised)
+    return len(after) < len(before) and set(after) <= set(before)
 
 
 def snapshot_header_lines(snapshot) -> list[str]:
@@ -816,6 +853,7 @@ class ApplicationPackWorkflow:
         pack = self.refresh_staleness(pack_id)
         if pack.status == PackStatus.STALE: raise PackConflictError("Pack inputs changed; create a new version.")
         item = self._packs.item(pack_id, item_id)
+        transient_retry_used = False
         for _ in range(10):
             if item.status in {ItemStatus.AWAITING_REVIEW, ItemStatus.APPROVED,
                                ItemStatus.REJECTED, ItemStatus.FAILED}:
@@ -825,6 +863,7 @@ class ApplicationPackWorkflow:
                     return item
                 try:
                     current = self._packs.artifact(pack_id, item_id)
+                    removal_only = False
                     revising = item.status == ItemStatus.NEEDS_REVISION or bool(
                         item.regeneration_feedback and current)
                     if item.artifact_type == "tailored_resume":
@@ -835,6 +874,8 @@ class ApplicationPackWorkflow:
                         content = self._measured('revision' if revising else 'generation', item,
                             lambda: self._model.revise_resume(state, snapshot.preference_versions) if revising
                             else self._model.resume(state, snapshot.preference_versions)).model_dump(mode="json")
+                        removal_only = (item.status == ItemStatus.NEEDS_REVISION and current is not None
+                                        and _only_removed_claims(current, content))
                     else:
                         context = self._context(pack_id, item)
                         if revising:
@@ -845,8 +886,12 @@ class ApplicationPackWorkflow:
                         else:
                             result = self._measured("generation", item, lambda: self._model.cover_letter(context) if item.artifact_type == "cover_letter" else self._model.application_answer(context))
                         content = result.model_dump(mode="json")
+                        if item.artifact_type == "cover_letter":
+                            content = normalize_letter_frame(content)
                     item = self._persist_item('save_artifact', pack_id, item_id, expected_version=item.version,
-                        content=content, revision=item.status == ItemStatus.NEEDS_REVISION)
+                        # A code repair that only removed rejected bullets does not use up
+                        # the model rewrite a remaining problem may still need.
+                        content=content, revision=item.status == ItemStatus.NEEDS_REVISION and not removal_only)
                 except PackConflictError:
                     raise
                 except Exception as exc:
@@ -855,6 +900,12 @@ class ApplicationPackWorkflow:
                                    pack_id, item_id, item.artifact_type, type(exc).__name__,
                                    getattr(exc, "status_code", None))
                     if _validation_shape(exc):logger.warning("Material schema errors: %s", _validation_shape(exc))
+                    # A slow or briefly unavailable provider gets exactly one more
+                    # attempt; anything else, or a second failure, stays terminal.
+                    if not transient_retry_used and _transient_provider_error(exc):
+                        transient_retry_used = True
+                        logger.warning("Retrying material generation once: pack=%s item=%s", pack_id, item_id)
+                        continue
                     return self._persist_item('fail_item', pack_id, item_id, expected_version=item.version)
             elif item.status == ItemStatus.VERIFYING:
                 content = self._packs.artifact(pack_id, item_id)

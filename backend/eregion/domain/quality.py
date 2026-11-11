@@ -300,9 +300,16 @@ def ensure_foundational_resume_sections(
                 # A citation to a whole skill block does not prove the writer
                 # actually retained every skill. Restore the positive source
                 # clauses directly, instead of treating its ID as full coverage.
-                claims = [SupportedClaim(text=clause, evidence_ids=[key], source_entry_id=source.source_entry_id)
-                          for key in source.evidence_ids
-                          for clause in affirmative_skill_clauses(evidence_by_id.get(key, ''))]
+                # Two imports of one resume can hold the same skill block twice;
+                # restore each skill once, citing its first evidence.
+                claims, restored_texts = [], set()
+                for key in source.evidence_ids:
+                    for clause in affirmative_skill_clauses(evidence_by_id.get(key, '')):
+                        if normalize_claim_text(clause) in restored_texts:
+                            continue
+                        restored_texts.add(normalize_claim_text(clause))
+                        claims.append(SupportedClaim(text=clause, evidence_ids=[key],
+                                                     source_entry_id=source.source_entry_id))
                 if not claims:
                     if existing_index is not None:
                         entries.pop(existing_index)

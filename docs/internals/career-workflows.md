@@ -125,6 +125,23 @@ The work is done by `ApplicationPackWorkflow`
    checks immutable citations first (every cited evidence id and version must be
    in the snapshot), then structure, length and preference rules (for example a
    maximum number of summary sentences), then meaning through a semantic judge.
+   In cover letters and answers, each sentence is classified by who it is about.
+   A first-person sentence with fact words (built, led, years, a number, "my
+   experience", ...) is a candidate fact and must cite evidence; so is an
+   employer-requirement sentence ("the role requires ...") the posting does not
+   state exactly. A sentence about the employer or team is checked by the judge
+   against the posting, never rejected for lacking candidate evidence. The
+   paragraph label chosen by the model does not decide this. The opening may name
+   the role by its main title (before a " - " or "," suffix). A greeting that
+   may name a person becomes "Dear Hiring Team," and a sign-off containing a
+   claim becomes "Sincerely," in code instead of failing the letter.
+   Resume skills that are exactly an item listed in the cited Skills text are
+   checked in code. The remaining claims are judged in chunks of at most 6
+   (`JUDGE_CHUNK`), up to 2 requests in parallel (`JUDGE_WORKERS`); a failed request fails closed
+   only for its own claims. Resume claims are judged without the job posting,
+   which can never support a candidate fact. Verdicts for an identical claim and
+   evidence are reused, so re-checking a draft after a bullet is removed sends
+   nothing new to the judge.
    The writer contract and the structure check share one placement rule
    (`entry_section` in [`quality.py`](../../backend/eregion/domain/quality.py)):
    a loose `other` fact such as confirmed career evidence is summary evidence
@@ -133,12 +150,21 @@ The work is done by `ApplicationPackWorkflow`
    not repeated as bullets. Before writing, a resume quote holding only the
    name/contact header is dropped, and a bullet from an older import of the
    same resume is superseded by the same dated entry from a newer import even
-   when the imports swapped employer and role. The name/contact header comes
+   when the imports swapped employer and role; of two identical quotes, only the
+   one with more entry metadata is kept. When the semantic judge rejects only
+   whole bullets, revision first removes them in code and runs the same cleanup
+   as writing (a duplicated skill block restores each skill once); a model
+   rewrite happens only if that repair fails the structure check. The name/contact header comes
    from the header lines frozen with the pack (a preferred name in parentheses,
    such as "Alex (Sam) Example", counts as a name), or, for a pack frozen
    without them, from the analyzed resume; it is display data, never evidence.
 4. **Revise.** An item with issues becomes `needs_revision` and is revised from
    the same evidence snapshot, at most `max_revisions` times (0–3, default 1).
+   A generation request that times out, loses its connection, is rate-limited or
+   gets a 5xx response is retried once; a second failure, or any other error,
+   fails the item until the user retries it.
+   A resume repair that only removes rejected bullets (done in code) does not
+   count toward that limit, so a remaining problem can still get a model rewrite.
    An opt-in patch mode revises only the cover-letter paragraphs named by the
    issues (`JOB_AGENT_OPT_MATERIAL_PATCHES`).
 5. **Review.** Verified items wait for the user's review. Approval binds to the

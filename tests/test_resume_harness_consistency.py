@@ -133,3 +133,59 @@ def test_pack_header_comes_from_the_snapshot_or_its_header_quote():
     recovered = snapshot_header_lines(SimpleNamespace(items=[header], resume_header_lines=[]))
     assert recovered[0] == 'Alex (Sam) Example' and len(recovered) == 2
     assert snapshot_header_lines(SimpleNamespace(items=[], resume_header_lines=[])) == []
+
+
+SKILLS_TEXT = 'Languages: Python, SQL, Java'
+
+
+def skills_analysis():
+    """One Skills entry holding the same block twice, as two resume imports leave it."""
+    evidence = [ResumeEvidence(evidence_id=key, source_section='Skills', exact_text=SKILLS_TEXT,
+                               source_entry_id='SRC-skills') for key in ('E-s1', 'E-s2')]
+    evidence.append(ResumeEvidence(evidence_id='E-job', source_section='Experience', exact_text=JOB_TEXT,
+                                   source_entry_id='SRC-job'))
+    sources = [ResumeSourceEntry(source_entry_id='SRC-skills', entry_type='skills', heading='Skills',
+                                 evidence_ids=['E-s1', 'E-s2']),
+               ResumeSourceEntry(source_entry_id='SRC-job', entry_type='experience', heading='Analyst',
+                                 organization='Example Corp', start_date='2023', end_date='2024', evidence_ids=['E-job'])]
+    return ResumeAnalysis(summary='', skills=[], education=[], evidence=evidence, source_entries=sources)
+
+
+def test_a_duplicated_skill_block_restores_each_skill_once():
+    data = skills_analysis()
+    restored = ensure_foundational_resume_sections(TailoredResume(sections=[]), data.source_entries,
+        {e.evidence_id: e.exact_text for e in data.evidence})
+    skills = next(s for s in restored.sections if s.section_type == 'skills')
+    assert [c.text for c in skills.entries[0].bullets] == ['Python', 'SQL', 'Java']
+
+
+def test_one_rejected_bullet_is_removed_in_code_not_by_a_model_rewrite():
+    from eregion.domain.resume_selection import remove_unsupported
+    from eregion.domain.schemas import UnsupportedClaim, VerificationResult
+    from eregion.domain.workflow.state import AgentState, AgentStatus, Step
+    data = skills_analysis()
+    embellished = 'Built an AI forecasting service in Python that cut reporting time by 30 percent.'
+    job = ResumeEntry(entry_id='SRC-job', heading='Analyst', subheading='Example Corp', start_date='2023', end_date='2024',
+        bullets=[SupportedClaim(text=JOB_TEXT, evidence_ids=['E-job'], source_entry_id='SRC-job'),
+                 SupportedClaim(text=embellished, evidence_ids=['E-job'], source_entry_id='SRC-job')])
+    draft = ensure_foundational_resume_sections(
+        TailoredResume(sections=[ResumeSection(section_type='experience', title='Experience', entries=[job])]),
+        data.source_entries, {e.evidence_id: e.exact_text for e in data.evidence})
+    state = AgentState(run_id='r', step=Step.REVISE_RESUME, status=AgentStatus.REVISING,
+        resume_text='EXPERIENCE\n' + JOB_TEXT + '\nSKILLS\n' + SKILLS_TEXT, job_description='Example role',
+        resume_analysis=data, tailored_resume=draft, verification=VerificationResult(passed=False,
+            unsupported_claims=[UnsupportedClaim(claim=embellished, reason='AI is not in the evidence.')],
+            revision_feedback=['Remove the unsupported qualifier.']))
+    repaired = remove_unsupported(state)
+    assert repaired is not None
+    assert embellished not in [c.text for c in repaired.claims()] and JOB_TEXT in [c.text for c in repaired.claims()]
+
+
+def test_identical_quotes_from_two_imports_keep_exactly_one():
+    def copy(key, employer):
+        return SimpleNamespace(evidence_id=key, current=SimpleNamespace(employer_or_project=employer, role=None,
+            start_date=None, end_date=None))
+    rich, bare = copy('b', 'Skills'), copy('a', None)
+    assert policy._copy_rank(rich) > policy._copy_rank(bare)
+    # With equal metadata the lower id wins, so exactly one of two copies survives.
+    assert policy._copy_rank(copy('a', None)) > policy._copy_rank(copy('b', None))

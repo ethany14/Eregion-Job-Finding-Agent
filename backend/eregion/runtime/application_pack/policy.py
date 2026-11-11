@@ -46,6 +46,14 @@ def _same_source_entry(left, right) -> bool:
         right.category, right.start_date, right.end_date) and names(left) == names(right)
 
 
+def _copy_rank(item):
+    """Order identical quotes so exactly one survives: richer metadata, then lower id."""
+    current = item.current
+    metadata = sum(bool(value) for value in (current.employer_or_project, current.role,
+                                              current.start_date, current.end_date))
+    return (metadata, tuple(-ord(c) for c in item.evidence_id))
+
+
 def _same_dated_entry(fragment, block) -> bool:
     """A bullet from one import and a whole entry from another import of the same resume.
 
@@ -117,7 +125,11 @@ class EvidenceSelectionPolicy:
             if quote and any(other.evidence_id != item.evidence_id
                    and (_same_source_entry(other.current, item.current)
                         or (len(quote) >= 40 and _same_dated_entry(item.current, other.current)))
-                   and len(normalize_text(other.current.claim_text)) > len(quote)
+                   and (len(normalize_text(other.current.claim_text)) > len(quote)
+                        # An identical copy from another import: keep exactly one,
+                        # the copy with more entry metadata (then the lower id).
+                        or (normalize_text(other.current.claim_text) == quote
+                            and _copy_rank(other) > _copy_rank(item)))
                    and quote in normalize_text(other.current.claim_text)
                    for other in source_entries):
                 by_id.pop(item.evidence_id, None)

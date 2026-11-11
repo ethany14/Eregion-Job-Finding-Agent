@@ -914,7 +914,7 @@ def test_resume_provider_failure_is_terminal_and_explicit_retry_recovers(setup):
     workflow.generate_many(pack.pack_id, ['tailored_resume'], idempotency_key='first')
     item = packs.items(pack.pack_id)[0]
     assert item.status == ItemStatus.FAILED
-    assert broken.calls == 1
+    assert broken.calls == 2  # One automatic retry for a timeout, then terminal.
     assert packs.artifact(pack.pack_id, item.pack_item_id) is None
     workflow._model = FakePackModel()
     workflow.generate_many(pack.pack_id, ['tailored_resume'], idempotency_key='explicit-retry')
@@ -922,6 +922,39 @@ def test_resume_provider_failure_is_terminal_and_explicit_retry_recovers(setup):
     assert recovered.status == ItemStatus.AWAITING_REVIEW
     assert recovered.verification.passed
     assert len(packs.versions(pack.pack_id, item.pack_item_id)) == 1
+
+
+def test_cover_letter_timeout_is_retried_once_and_then_succeeds(setup):
+    workflow, packs, _, _, saved, _ = setup
+    class SlowOnce(FakePackModel):
+        calls = 0
+        def cover_letter(self, context):
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError('synthetic provider timeout')
+            return super().cover_letter(context)
+    model = SlowOnce()
+    workflow._model = model
+    pack = workflow.create(saved.application.application_id,
+        expected_version=saved.application.version, idempotency_key='slow-letter')
+    workflow.generate_many(pack.pack_id, ['cover_letter'], idempotency_key='first')
+    item = packs.items(pack.pack_id)[0]
+    assert model.calls == 2 and item.status == ItemStatus.AWAITING_REVIEW
+
+
+def test_a_non_transient_generation_error_is_not_retried(setup):
+    workflow, packs, _, _, saved, _ = setup
+    class Broken(FakePackModel):
+        calls = 0
+        def cover_letter(self, context):
+            self.calls += 1
+            raise ValueError('synthetic schema problem')
+    model = Broken()
+    workflow._model = model
+    pack = workflow.create(saved.application.application_id,
+        expected_version=saved.application.version, idempotency_key='broken-letter')
+    workflow.generate_many(pack.pack_id, ['cover_letter'], idempotency_key='first')
+    assert model.calls == 1 and packs.items(pack.pack_id)[0].status == ItemStatus.FAILED
 
 
 def test_resume_verifier_failure_preserves_draft_without_marking_ready(setup):
