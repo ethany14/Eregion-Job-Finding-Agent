@@ -17,6 +17,7 @@
 - [Development and repository map](development.md)
 - [Jev and performance](jev-benchmark.md)
 - [LinkedIn MCP configuration example](examples/linkedin-mcp.json)
+- [Floo MCP configuration example](examples/floo-mcp.json)
 
 The evaluation report is the one published summary of testing. Detailed dated
 test reports, plans and raw measurements are kept locally by the maintainers and
