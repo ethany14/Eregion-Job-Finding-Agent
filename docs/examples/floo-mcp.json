@@ -1,0 +1,14 @@
+{
+  "servers": [
+    {
+      "server_id": "floo",
+      "required": false,
+      "transport": "streamable_http",
+      "url": "https://api.getfloo.com/mcp",
+      "oauth": true,
+      "startup_timeout_seconds": 120,
+      "call_timeout_seconds": 120,
+      "max_result_bytes": 2000000
+    }
+  ]
+}
